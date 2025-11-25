@@ -32,14 +32,23 @@ import Logging
 /// ```swift
 /// import MCP
 ///
-/// // Create a streaming HTTP transport with bearer token authentication
+/// // Create a streaming HTTP transport using OAuth (PKCE + dynamic client)
+/// struct BrowserUserAgent: OAuthUserAgent {
+///     func authorize(url: URL, redirectURI: URL) async throws -> URL {
+///         // Present the URL to the user and return the final redirect URI
+///         fatalError("Implement platform-specific browser handoff")
+///     }
+/// }
+///
+/// let oauth = OAuthConfiguration(
+///     redirectURI: URL(string: "myapp://callback")!,
+///     scopes: ["mcp"],
+///     userAgent: BrowserUserAgent()
+/// )
+///
 /// let transport = HTTPClientTransport(
 ///     endpoint: URL(string: "https://api.example.com/mcp")!,
-///     requestModifier: { request in
-///         var modifiedRequest = request
-///         modifiedRequest.addValue("Bearer your-token-here", forHTTPHeaderField: "Authorization")
-///         return modifiedRequest
-///     }
+///     oauth: oauth
 /// )
 ///
 /// // Initialize the client with streaming transport
@@ -75,6 +84,9 @@ public actor HTTPClientTransport: Transport {
     private var initialSessionIDSignalTask: Task<Void, Never>?
     private var initialSessionIDContinuation: CheckedContinuation<Void, Never>?
 
+    private let oauthClient: OAuthClient?
+    private let canonicalResource: URL?
+
     /// Creates a new HTTP transport client with the specified endpoint
     ///
     /// - Parameters:
@@ -90,6 +102,7 @@ public actor HTTPClientTransport: Transport {
         streaming: Bool = true,
         sseInitializationTimeout: TimeInterval = 10,
         requestModifier: @escaping (URLRequest) -> URLRequest = { $0 },
+        oauth: OAuthConfiguration? = nil,
         logger: Logger? = nil
     ) {
         self.init(
@@ -98,6 +111,7 @@ public actor HTTPClientTransport: Transport {
             streaming: streaming,
             sseInitializationTimeout: sseInitializationTimeout,
             requestModifier: requestModifier,
+            oauth: oauth,
             logger: logger
         )
     }
@@ -108,6 +122,7 @@ public actor HTTPClientTransport: Transport {
         streaming: Bool = false,
         sseInitializationTimeout: TimeInterval = 10,
         requestModifier: @escaping (URLRequest) -> URLRequest = { $0 },
+        oauth: OAuthConfiguration? = nil,
         logger: Logger? = nil
     ) {
         self.endpoint = endpoint
@@ -121,12 +136,27 @@ public actor HTTPClientTransport: Transport {
         self.messageStream = AsyncThrowingStream { continuation = $0 }
         self.messageContinuation = continuation
 
-        self.logger =
+        let resolvedLogger =
             logger
             ?? Logger(
                 label: "mcp.transport.http.client",
                 factory: { _ in SwiftLogNoOpLogHandler() }
             )
+        self.logger = resolvedLogger
+
+        self.canonicalResource = Self.canonicalResourceURL(for: endpoint)
+        if let oauthConfig = oauth, let resource = self.canonicalResource {
+            self.oauthClient = OAuthClient(
+                configuration: oauthConfig,
+                session: session,
+                logger: resolvedLogger
+            )
+            resolvedLogger.debug("OAuth enabled for HTTP transport", metadata: [
+                "resource": "\(resource)",
+            ])
+        } else {
+            self.oauthClient = nil
+        }
     }
 
     // Setup the initial session ID signal
@@ -209,6 +239,10 @@ public actor HTTPClientTransport: Transport {
     /// - Parameter data: The JSON-RPC message to send
     /// - Throws: MCPError for transport failures or server errors
     public func send(_ data: Data) async throws {
+        try await sendInternal(data, allowRetry: true)
+    }
+
+    private func sendInternal(_ data: Data, allowRetry: Bool) async throws {
         guard isConnected else {
             throw MCPError.internalError("Transport not connected")
         }
@@ -227,13 +261,51 @@ public actor HTTPClientTransport: Transport {
         // Apply request modifier
         request = requestModifier(request)
 
+        // Add OAuth bearer token if configured
+        if let oauthClient = oauthClient, let resource = canonicalResource {
+            let token = try await oauthClient.token(for: resource)
+            request.setValue("Bearer \(token.accessToken)", forHTTPHeaderField: "Authorization")
+        }
+
         #if os(Linux)
             // Linux implementation using data(for:) instead of bytes(for:)
             let (responseData, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse,
+                http.statusCode == 401,
+                let oauthClient = oauthClient,
+                let resource = canonicalResource,
+                allowRetry
+            {
+                let header = http.value(forHTTPHeaderField: "WWW-Authenticate")
+                try await oauthClient.handleUnauthorized(
+                    wwwAuthenticateHeader: header,
+                    resource: resource
+                )
+                try await sendInternal(data, allowRetry: false)
+                return
+            }
             try await processResponse(response: response, data: responseData)
         #else
             // macOS and other platforms with bytes(for:) support
             let (responseStream, response) = try await session.bytes(for: request)
+            if let http = response as? HTTPURLResponse,
+                http.statusCode == 401,
+                let oauthClient = oauthClient,
+                let resource = canonicalResource,
+                allowRetry
+            {
+                var buffer = Data()
+                for try await byte in responseStream {
+                    buffer.append(byte)
+                }
+                let header = http.value(forHTTPHeaderField: "WWW-Authenticate")
+                try await oauthClient.handleUnauthorized(
+                    wwwAuthenticateHeader: header,
+                    resource: resource
+                )
+                try await sendInternal(data, allowRetry: false)
+                return
+            }
             try await processResponse(response: response, stream: responseStream)
         #endif
     }
@@ -381,6 +453,27 @@ public actor HTTPClientTransport: Transport {
         return messageStream
     }
 
+    // Builds the canonical resource URL for OAuth resource indicators.
+    private static func canonicalResourceURL(for endpoint: URL) -> URL? {
+        guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        components.scheme = components.scheme?.lowercased()
+        components.host = components.host?.lowercased()
+
+        if components.path == "/" {
+            components.path = ""
+        } else if components.path.hasSuffix("/") && components.path.count > 1 {
+            components.path.removeLast()
+        }
+
+        return components.url
+    }
+
     // MARK: - SSE
 
     /// Starts listening for server events using SSE
@@ -499,6 +592,11 @@ public actor HTTPClientTransport: Transport {
             // Apply request modifier
             request = requestModifier(request)
 
+            if let oauthClient = oauthClient, let resource = canonicalResource {
+                let token = try await oauthClient.token(for: resource)
+                request.setValue("Bearer \(token.accessToken)", forHTTPHeaderField: "Authorization")
+            }
+
             logger.debug("Starting SSE connection")
 
             // Create URLSession task for SSE
@@ -509,6 +607,18 @@ public actor HTTPClientTransport: Transport {
             }
 
             // Check response status
+            if httpResponse.statusCode == 401,
+                let oauthClient = oauthClient,
+                let resource = canonicalResource
+            {
+                let header = httpResponse.value(forHTTPHeaderField: "WWW-Authenticate")
+                try await oauthClient.handleUnauthorized(
+                    wwwAuthenticateHeader: header,
+                    resource: resource
+                )
+                throw MCPError.internalError("Authentication required")
+            }
+
             guard httpResponse.statusCode == 200 else {
                 // If the server returns 405 Method Not Allowed,
                 // it indicates that the server doesn't support SSE streaming.
