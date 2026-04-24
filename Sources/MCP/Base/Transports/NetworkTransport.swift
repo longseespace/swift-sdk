@@ -560,8 +560,7 @@ import Logging
             var messageWithNewline = message
             messageWithNewline.append(UInt8(ascii: "\n"))
 
-            // Use a local actor-isolated variable to track continuation state
-            var sendContinuationResumed = false
+            let sendContinuationGate = ContinuationResumeGate()
 
             try await withCheckedThrowingContinuation {
                 [weak self] (continuation: CheckedContinuation<Void, Swift.Error>) in
@@ -577,9 +576,8 @@ import Logging
                     completion: .contentProcessed { [weak self] error in
                         guard let self = self else { return }
 
-                        Task { @MainActor in
-                            if !sendContinuationResumed {
-                                sendContinuationResumed = true
+                        Task {
+                            if await sendContinuationGate.claim() {
                                 if let error = error {
                                     self.logger.error("Send error: \(error)")
 
@@ -796,7 +794,7 @@ import Logging
         /// - Returns: The received data chunk
         /// - Throws: Network errors or transport failures
         private func receiveData() async throws -> Data {
-            var receiveContinuationResumed = false
+            let receiveContinuationGate = ContinuationResumeGate()
 
             return try await withCheckedThrowingContinuation {
                 [weak self] (continuation: CheckedContinuation<Data, Swift.Error>) in
@@ -808,9 +806,8 @@ import Logging
                 let maxLength = bufferConfig.maxReceiveBufferSize ?? Int.max
                 connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) {
                     content, _, isComplete, error in
-                    Task { @MainActor in
-                        if !receiveContinuationResumed {
-                            receiveContinuationResumed = true
+                    Task {
+                        if await receiveContinuationGate.claim() {
                             if let error = error {
                                 continuation.resume(throwing: MCPError.transportError(error))
                             } else if let content = content {
@@ -834,6 +831,18 @@ import Logging
 
         private func setIsConnected(_ connected: Bool) {
             self.isConnected = connected
+        }
+    }
+
+    private actor ContinuationResumeGate {
+        private var didResume = false
+
+        func claim() -> Bool {
+            guard !didResume else {
+                return false
+            }
+            didResume = true
+            return true
         }
     }
 
