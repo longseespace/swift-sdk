@@ -78,6 +78,14 @@ final class MockDiscoveryClient: OAuthDiscoveryFetching, @unchecked Sendable {
 final class MockTokenClient: OAuthTokenRequesting, @unchecked Sendable {
     var requestCallCount = 0
     var capturedParameters: [String: String]?
+    var capturedAuthentication: OAuthConfiguration.TokenEndpointAuthentication?
+    var requestHandler:
+        (@Sendable (
+            _ parameters: inout [String: String],
+            _ endpoint: URL,
+            _ authentication: OAuthConfiguration.TokenEndpointAuthentication,
+            _ session: URLSession
+        ) async throws -> OAuthTokenResponse)?
     var tokenResponse = OAuthTokenResponse(
         accessToken: "mock-access-token",
         tokenType: "Bearer",
@@ -94,7 +102,35 @@ final class MockTokenClient: OAuthTokenRequesting, @unchecked Sendable {
     ) async throws -> OAuthTokenResponse {
         requestCallCount += 1
         capturedParameters = parameters
+        capturedAuthentication = authentication
+        if let requestHandler {
+            return try await requestHandler(&parameters, endpoint, authentication, session)
+        }
         return tokenResponse
+    }
+}
+
+final class RecordingTokenStorage: TokenStorage, @unchecked Sendable {
+    private var token: OAuthAccessToken?
+    var saveCallCount = 0
+    var clearCallCount = 0
+
+    init(token: OAuthAccessToken? = nil) {
+        self.token = token
+    }
+
+    func save(_ token: OAuthAccessToken) {
+        saveCallCount += 1
+        self.token = token
+    }
+
+    func load() -> OAuthAccessToken? {
+        token
+    }
+
+    func clear() {
+        clearCallCount += 1
+        token = nil
     }
 }
 
@@ -425,5 +461,104 @@ struct OAuthAuthorizerTests {
         #expect(handled == true)
         #expect(registrar.registerCallCount == 1)
         #expect(tokenStorage.load()?.clientID == assignedClientID)
+    }
+
+    @Test("authorizer restores persisted dynamic client credentials before token refresh")
+    func testAuthorizerRestoresPersistedDynamicClientCredentials() async throws {
+        let tokenStorage = InMemoryTokenStorage()
+        tokenStorage.save(OAuthAccessToken(
+            value: "expired-access-token",
+            tokenType: "Bearer",
+            expiresAt: .distantPast,
+            scopes: [],
+            authorizationServer: nil,
+            refreshToken: "refresh-token",
+            clientID: "registered-client",
+            clientSecret: "registered-secret",
+            tokenEndpointAuthMethod: "client_secret_post"
+        ))
+
+        let tokenClient = MockTokenClient()
+        let authorizer = OAuthAuthorizer(
+            configuration: OAuthConfiguration(authentication: .none(clientID: "")),
+            tokenStorage: tokenStorage,
+            urlValidator: MockURLValidator(),
+            discoveryClient: MockDiscoveryClient(),
+            tokenEndpointClient: tokenClient,
+            clientRegistrar: MockClientRegistrar(),
+            authCodeFlow: MockAuthCodeFlow()
+        )
+
+        _ = try await authorizer.handleChallenge(
+            statusCode: 401,
+            headers: headers401,
+            endpoint: endpoint,
+            operationKey: nil,
+            session: .shared
+        )
+
+        #expect(
+            tokenClient.capturedAuthentication
+                == .clientSecretPost(
+                    clientID: "registered-client",
+                    clientSecret: "registered-secret"
+                )
+        )
+    }
+
+    @Test("handleChallenge 401 refresh failure preserves stored refresh token")
+    func testHandleChallenge401RefreshFailurePreservesStoredRefreshToken() async {
+        let tokenStorage = RecordingTokenStorage(token: OAuthAccessToken(
+            value: "expired-access-token",
+            tokenType: "Bearer",
+            expiresAt: .distantPast,
+            scopes: ["mcp:read", "mcp:write"],
+            authorizationServer: nil,
+            refreshToken: "refresh-token"
+        ))
+        let tokenClient = MockTokenClient()
+        tokenClient.requestHandler = { parameters, _, _, _ in
+            throw OAuthAuthorizationError.tokenRequestFailed(
+                statusCode: 400,
+                oauthError: parameters["grant_type"] == "refresh_token" ? "invalid_grant" : nil
+            )
+        }
+
+        let authorizer = OAuthAuthorizer(
+            configuration: OAuthConfiguration(
+                grantType: .clientCredentials,
+                authentication: .clientSecretBasic(clientID: "client", clientSecret: "secret")
+            ),
+            tokenStorage: tokenStorage,
+            urlValidator: MockURLValidator(),
+            discoveryClient: MockDiscoveryClient(),
+            tokenEndpointClient: tokenClient,
+            clientRegistrar: MockClientRegistrar(),
+            authCodeFlow: MockAuthCodeFlow()
+        )
+
+        do {
+            _ = try await authorizer.handleChallenge(
+                statusCode: 401,
+                headers: headers401,
+                endpoint: endpoint,
+                operationKey: "tools/call",
+                session: .shared
+            )
+            Issue.record("Expected handleChallenge to throw after refresh and reacquire both failed")
+        } catch let error as OAuthAuthorizationError {
+            switch error {
+            case .tokenRequestFailed(statusCode: 400, _):
+                break
+            default:
+                Issue.record("Unexpected OAuth error: \(error.localizedDescription)")
+            }
+        } catch {
+            Issue.record("Unexpected error type: \(error)")
+        }
+
+        #expect(tokenClient.requestCallCount == 2)
+        #expect(tokenStorage.clearCallCount == 0)
+        #expect(tokenStorage.load()?.refreshToken == "refresh-token")
     }
 }

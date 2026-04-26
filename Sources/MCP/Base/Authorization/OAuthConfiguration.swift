@@ -368,6 +368,7 @@ public struct OAuthConfiguration: Sendable {
         authentication: TokenEndpointAuthentication,
         retryPolicy: RetryPolicy = .default,
         endpointOverrides: EndpointOverrides = .none,
+        allowLoopbackHTTPAuthorizationServerEndpoints: Bool = false,
         authorizationRedirectURI: URL? = nil,
         clientName: String = "mcp-swift-sdk",
         additionalTokenRequestParameters: [String: String] = [:],
@@ -379,7 +380,7 @@ public struct OAuthConfiguration: Sendable {
         self.authentication = authentication
         self.retryPolicy = retryPolicy
         self.endpointOverrides = endpointOverrides
-        self.allowLoopbackHTTPAuthorizationServerEndpoints = false
+        self.allowLoopbackHTTPAuthorizationServerEndpoints = allowLoopbackHTTPAuthorizationServerEndpoints
         self.authorizationRedirectURI =
             authorizationRedirectURI ?? Self.defaultAuthorizationRedirectURI()
         self.clientName = clientName

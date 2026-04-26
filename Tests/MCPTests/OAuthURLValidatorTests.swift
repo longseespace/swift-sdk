@@ -65,6 +65,16 @@ struct OAuthURLValidatorTests {
             URL(string: "http://localhost:8080")!, context: "test")
     }
 
+    @Test("OAuth configuration exposes loopback auth-server compatibility flag")
+    func testOAuthConfigurationAllowsLoopbackAuthorizationServersWhenRequested() {
+        let config = OAuthConfiguration(
+            authentication: .none(clientID: "client"),
+            allowLoopbackHTTPAuthorizationServerEndpoints: true
+        )
+
+        #expect(config.allowLoopbackHTTPAuthorizationServerEndpoints)
+    }
+
     @Test("Rejects loopback HTTP when flag is not set")
     func testValidateAuthorizationServerRejectsLoopbackWhenNotAllowed() {
         #expect(throws: OAuthAuthorizationError.self) {

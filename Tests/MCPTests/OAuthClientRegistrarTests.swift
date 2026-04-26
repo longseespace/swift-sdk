@@ -91,7 +91,10 @@ import Testing
 
         @Test("Returns registration response and updated authentication on success")
         func testRegisterSucceeds() async throws {
-            let body = try successRegistrationBody(clientID: "registered-client")
+            let body = try JSONSerialization.data(withJSONObject: [
+                "client_id": "registered-client",
+                "client_secret": "registered-secret",
+            ])
             let (session, key) = makeIsolatedSession()
             await IsolatedMockURLProtocol.setHandler(key: key) { _ in
                 let response = HTTPURLResponse(
@@ -108,7 +111,10 @@ import Testing
             )
 
             let resultValue = try #require(result)
-            let expected = OAuthConfiguration.TokenEndpointAuthentication.none(clientID: "registered-client")
+            let expected = OAuthConfiguration.TokenEndpointAuthentication.clientSecretBasic(
+                clientID: "registered-client",
+                clientSecret: "registered-secret"
+            )
             #expect(resultValue.updatedAuthentication == expected)
         }
 
@@ -187,6 +193,26 @@ import Testing
                 current: .clientSecretBasic(clientID: "old-id", clientSecret: "kept-secret")
             )
             let expected = OAuthConfiguration.TokenEndpointAuthentication.clientSecretBasic(clientID: "new-id", clientSecret: "kept-secret")
+            #expect(result == expected)
+        }
+
+        @Test("updatedAuthentication promotes public clients to secret auth when registration issues a secret")
+        func testUpdatedAuthenticationPromotesPublicClientWhenSecretIssued() {
+            let registration = OAuthClientRegistrationResponse(
+                clientID: "new-id",
+                clientSecret: "issued-secret",
+                tokenEndpointAuthMethod: nil,
+                clientSecretExpiresAt: nil
+            )
+            let result = OAuthClientRegistrar.updatedAuthentication(
+                from: registration,
+                current: .none(clientID: "")
+            )
+
+            let expected = OAuthConfiguration.TokenEndpointAuthentication.clientSecretBasic(
+                clientID: "new-id",
+                clientSecret: "issued-secret"
+            )
             #expect(result == expected)
         }
     }

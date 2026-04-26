@@ -143,6 +143,17 @@ public struct OAuthAccessToken: Sendable, Codable {
     /// before registration completes).
     public let clientID: String?
 
+    /// The OAuth `client_secret` active when this token was stored, if any.
+    ///
+    /// This lets clients persist dynamic client registration credentials across restarts when an
+    /// authorization server issues confidential client credentials during registration.
+    public let clientSecret: String?
+
+    /// The token endpoint auth method associated with the stored client credentials, if any.
+    ///
+    /// Values align with RFC 7591 names such as `client_secret_basic` or `client_secret_post`.
+    public let tokenEndpointAuthMethod: String?
+
     /// Creates a new access token record.
     public init(
         value: String,
@@ -151,7 +162,9 @@ public struct OAuthAccessToken: Sendable, Codable {
         scopes: Set<String>,
         authorizationServer: URL?,
         refreshToken: String?,
-        clientID: String? = nil
+        clientID: String? = nil,
+        clientSecret: String? = nil,
+        tokenEndpointAuthMethod: String? = nil
     ) {
         self.value = value
         self.tokenType = tokenType
@@ -160,6 +173,8 @@ public struct OAuthAccessToken: Sendable, Codable {
         self.authorizationServer = authorizationServer
         self.refreshToken = refreshToken
         self.clientID = clientID
+        self.clientSecret = clientSecret
+        self.tokenEndpointAuthMethod = tokenEndpointAuthMethod
     }
 
     /// Returns `true` if the token has expired or will expire within the skew window.

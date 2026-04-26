@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 #if canImport(FoundationNetworking)
     import FoundationNetworking
@@ -123,6 +124,7 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
     private var stepUpAttempts: [String: Int] = [:]
     private var clientRegistrationAttempted = false
     private var clientSecretExpiresAt: Date?
+    private let logger = Logger(subsystem: "io.modelcontextprotocol.swift-sdk", category: "OAuthAuthorizer")
 
     // MARK: - Composable Dependencies
 
@@ -195,6 +197,7 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
         self.tokenEndpointClient = tokenEndpointClient
         self.clientRegistrar = clientRegistrar
         self.authCodeFlow = authCodeFlow
+        restoreStoredClientAuthenticationIfNeeded()
     }
 
     // MARK: - HTTPClientAuthorizer
@@ -213,10 +216,16 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
             let selectedAuthorizationServer,
             !authorizationServersMatch(tokenAuthorizationServer, selectedAuthorizationServer)
         {
+            logger.error(
+                "[OAuth] clearing token due to authorization server mismatch endpoint=\(endpoint.absoluteString, privacy: .public) stored=\(tokenAuthorizationServer.absoluteString, privacy: .public) selected=\(selectedAuthorizationServer.absoluteString, privacy: .public) hasRefresh=\(accessToken.refreshToken != nil, privacy: .public)"
+            )
             tokenStorage.clear()
             return nil
         }
         if accessToken.isExpired() {
+            logger.error(
+                "[OAuth] access token expired endpoint=\(endpoint.absoluteString, privacy: .public) hasRefresh=\(accessToken.refreshToken != nil, privacy: .public) expiresAt=\(accessToken.expiresAt?.description ?? "nil", privacy: .public) authServer=\(accessToken.authorizationServer?.absoluteString ?? "nil", privacy: .public)"
+            )
             return nil
         }
         return "\(OAuthTokenType.bearer) \(accessToken.value)"
@@ -231,11 +240,18 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
     ) async throws -> Bool {
         try validateEndpointSecurity(for: endpoint)
         let challenge = challengeParser.parseBearer(from: headers)
+        let storedToken = tokenStorage.load()
 
         switch statusCode {
         case 401:
-            if let refreshToken = tokenStorage.load()?.refreshToken {
-                tokenStorage.clear()
+            logger.error(
+                "[OAuth] handling 401 endpoint=\(endpoint.absoluteString, privacy: .public) operationKey=\(operationKey ?? "nil", privacy: .public) storedHasAccess=\(storedToken?.value.isEmpty == false, privacy: .public) storedHasRefresh=\(storedToken?.refreshToken != nil, privacy: .public) storedExpiresAt=\(storedToken?.expiresAt?.description ?? "nil", privacy: .public) challengeScope=\(challenge?.scope ?? "nil", privacy: .public)"
+            )
+            if let refreshToken = storedToken?.refreshToken {
+                logger.error(
+                    "[OAuth] received 401 with refresh token endpoint=\(endpoint.absoluteString, privacy: .public) operationKey=\(operationKey ?? "nil", privacy: .public) challengeScope=\(challenge?.scope ?? "nil", privacy: .public)"
+                )
+                invalidateStoredAccessTokenPreservingRefresh(storedToken)
                 let metadata = try await discoverProtectedResourceMetadata(
                     endpoint: endpoint,
                     challenge: challenge,
@@ -257,9 +273,18 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
                     asMetadata: asMetadata,
                     session: session
                 ) {
+                    logger.error(
+                        "[OAuth] refresh succeeded after 401 endpoint=\(endpoint.absoluteString, privacy: .public) operationKey=\(operationKey ?? "nil", privacy: .public)"
+                    )
                     return true
                 }
+                logger.error(
+                    "[OAuth] refresh declined after 401 endpoint=\(endpoint.absoluteString, privacy: .public) operationKey=\(operationKey ?? "nil", privacy: .public) fallingBackToInteractive=true"
+                )
             } else {
+                logger.error(
+                    "[OAuth] received 401 without refresh token endpoint=\(endpoint.absoluteString, privacy: .public) operationKey=\(operationKey ?? "nil", privacy: .public) clearingStoredToken=true"
+                )
                 tokenStorage.clear()
             }
 
@@ -293,6 +318,9 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
                 return true
             }
 
+            logger.info(
+                "[OAuth] acquiring interactive token after 401 endpoint=\(endpoint.absoluteString, privacy: .public) operationKey=\(operationKey ?? "nil", privacy: .public) requestedScopes=\(requestedScopes?.sorted().joined(separator: " ") ?? "nil", privacy: .public)"
+            )
             try await acquireToken(
                 endpoint: endpoint,
                 metadata: metadata,
@@ -634,10 +662,16 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
         asMetadata: OAuthAuthorizationServerMetadata,
         session: URLSession
     ) async throws -> Bool {
+        logger.error(
+            "[OAuth] attempting refresh resource=\(resource.absoluteString, privacy: .public) requestedScopes=\(requestedScopes?.sorted().joined(separator: " ") ?? "nil", privacy: .public) refreshTokenLength=\(refreshToken.count, privacy: .public)"
+        )
         let tokenEndpoint: URL
         do {
             tokenEndpoint = try resolveTokenEndpoint(asMetadata: asMetadata)
         } catch {
+            logger.error(
+                "[OAuth] refresh aborted: token endpoint unavailable resource=\(resource.absoluteString, privacy: .public)"
+            )
             return false
         }
 
@@ -657,13 +691,22 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
                 session: session
             )
             storeTokenResponse(decoded, requestedScopes: requestedScopes)
+            logger.info(
+                "[OAuth] refresh token request succeeded resource=\(resource.absoluteString, privacy: .public)"
+            )
             return true
         } catch let error as OAuthAuthorizationError {
-            if case .tokenRequestFailed(let statusCode, _) = error,
+            if case .tokenRequestFailed(let statusCode, let oauthError) = error,
                 (400..<500).contains(statusCode)
             {
+                logger.error(
+                    "[OAuth] refresh token request rejected status=\(statusCode, privacy: .public) resource=\(resource.absoluteString, privacy: .public) oauthError=\(oauthError ?? "nil", privacy: .public)"
+                )
                 return false
             }
+            logger.error(
+                "[OAuth] refresh token request threw auth error resource=\(resource.absoluteString, privacy: .public) error=\(String(describing: error), privacy: .public)"
+            )
             throw error
         }
     }
@@ -710,6 +753,9 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
             scopeSet = requestedScopes ?? []
         }
         let expiresAt = decoded.expiresIn.map { Date().addingTimeInterval(TimeInterval($0)) }
+        logger.info(
+            "[OAuth] storing token response access=\(!decoded.accessToken.isEmpty, privacy: .public) refresh=\(decoded.refreshToken != nil, privacy: .public) expiresIn=\(decoded.expiresIn ?? -1, privacy: .public) requestedScopes=\(requestedScopes?.sorted().joined(separator: " ") ?? "nil", privacy: .public)"
+        )
         tokenStorage.save(OAuthAccessToken(
             value: decoded.accessToken,
             tokenType: OAuthTokenType.bearer,
@@ -717,7 +763,9 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
             scopes: scopeSet,
             authorizationServer: selectedAuthorizationServer,
             refreshToken: decoded.refreshToken,
-            clientID: nonEmptyClientID()
+            clientID: nonEmptyClientID(),
+            clientSecret: currentClientSecret(),
+            tokenEndpointAuthMethod: currentTokenEndpointAuthMethod()
         ))
     }
 
@@ -725,6 +773,28 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
     private func nonEmptyClientID() -> String? {
         let id = configuration.authentication.clientID
         return id.isEmpty ? nil : id
+    }
+
+    private func currentClientSecret() -> String? {
+        switch configuration.authentication {
+        case .clientSecretBasic(_, let clientSecret), .clientSecretPost(_, let clientSecret):
+            return clientSecret
+        case .none, .privateKeyJWT:
+            return nil
+        }
+    }
+
+    private func currentTokenEndpointAuthMethod() -> String? {
+        switch configuration.authentication {
+        case .clientSecretBasic:
+            return OAuthTokenEndpointAuthMethod.clientSecretBasic
+        case .clientSecretPost:
+            return OAuthTokenEndpointAuthMethod.clientSecretPost
+        case .none:
+            return OAuthTokenEndpointAuthMethod.none
+        case .privateKeyJWT:
+            return OAuthTokenEndpointAuthMethod.privateKeyJWT
+        }
     }
 
     private func resolveTokenEndpoint(
@@ -831,8 +901,91 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
             scopes: requestedScopes ?? [],
             authorizationServer: authorizationServer,
             refreshToken: nil,
-            clientID: nonEmptyClientID()
+            clientID: nonEmptyClientID(),
+            clientSecret: currentClientSecret(),
+            tokenEndpointAuthMethod: currentTokenEndpointAuthMethod()
         ))
+    }
+
+    private func invalidateStoredAccessTokenPreservingRefresh(_ storedToken: OAuthAccessToken?) {
+        guard let storedToken, storedToken.refreshToken != nil else { return }
+        tokenStorage.save(OAuthAccessToken(
+            value: "",
+            tokenType: storedToken.tokenType,
+            expiresAt: .distantPast,
+            scopes: storedToken.scopes,
+            authorizationServer: storedToken.authorizationServer ?? selectedAuthorizationServer,
+            refreshToken: storedToken.refreshToken,
+            clientID: storedToken.clientID ?? nonEmptyClientID(),
+            clientSecret: storedToken.clientSecret ?? currentClientSecret(),
+            tokenEndpointAuthMethod: storedToken.tokenEndpointAuthMethod
+                ?? currentTokenEndpointAuthMethod()
+        ))
+    }
+
+    private func restoreStoredClientAuthenticationIfNeeded() {
+        guard let storedToken = tokenStorage.load() else { return }
+        guard let restoredAuthentication = restoredAuthentication(from: storedToken) else { return }
+        configuration.authentication = restoredAuthentication
+    }
+
+    private func restoredAuthentication(
+        from storedToken: OAuthAccessToken
+    ) -> OAuthConfiguration.TokenEndpointAuthentication? {
+        switch configuration.authentication {
+        case .privateKeyJWT:
+            return nil
+
+        case .clientSecretBasic, .clientSecretPost:
+            guard
+                let storedClientID = normalizedStoredValue(storedToken.clientID),
+                let storedClientSecret = normalizedStoredValue(storedToken.clientSecret)
+            else {
+                return nil
+            }
+
+            if storedToken.tokenEndpointAuthMethod == OAuthTokenEndpointAuthMethod.clientSecretPost {
+                return .clientSecretPost(
+                    clientID: storedClientID,
+                    clientSecret: storedClientSecret
+                )
+            }
+
+            return .clientSecretBasic(
+                clientID: storedClientID,
+                clientSecret: storedClientSecret
+            )
+
+        case .none(let currentClientID):
+            let storedClientID = normalizedStoredValue(storedToken.clientID)
+            let storedClientSecret = normalizedStoredValue(storedToken.clientSecret)
+
+            if let storedClientID, let storedClientSecret {
+                if storedToken.tokenEndpointAuthMethod == OAuthTokenEndpointAuthMethod.clientSecretPost {
+                    return .clientSecretPost(
+                        clientID: storedClientID,
+                        clientSecret: storedClientSecret
+                    )
+                }
+
+                return .clientSecretBasic(
+                    clientID: storedClientID,
+                    clientSecret: storedClientSecret
+                )
+            }
+
+            if currentClientID.isEmpty, let storedClientID {
+                return .none(clientID: storedClientID)
+            }
+
+            return nil
+        }
+    }
+
+    private func normalizedStoredValue(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func makeAccessTokenProviderContext(

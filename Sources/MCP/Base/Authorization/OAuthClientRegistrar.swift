@@ -143,6 +143,22 @@ struct OAuthClientRegistrar: Sendable {
     ) -> OAuthConfiguration.TokenEndpointAuthentication {
         switch current {
         case .none:
+            if let issuedSecret = registration.clientSecret {
+                switch registration.tokenEndpointAuthMethod {
+                case OAuthTokenEndpointAuthMethod.clientSecretPost:
+                    return .clientSecretPost(
+                        clientID: registration.clientID,
+                        clientSecret: issuedSecret
+                    )
+                case OAuthTokenEndpointAuthMethod.clientSecretBasic, nil:
+                    return .clientSecretBasic(
+                        clientID: registration.clientID,
+                        clientSecret: issuedSecret
+                    )
+                default:
+                    return .none(clientID: registration.clientID)
+                }
+            }
             return .none(clientID: registration.clientID)
         case .clientSecretBasic(_, let currentSecret):
             return .clientSecretBasic(
