@@ -544,7 +544,11 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
     ) async throws {
         let asMetadata = try await resolveAuthorizationServerMetadata(
             metadata: metadata, session: session)
-        try await maybeRegisterClient(asMetadata: asMetadata, session: session)
+        try await maybeRegisterClient(
+            asMetadata: asMetadata,
+            requestedScopes: requestedScopes,
+            session: session
+        )
         let resource = try canonicalResource(for: endpoint)
 
         switch configuration.grantType {
@@ -715,6 +719,7 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
 
     private func maybeRegisterClient(
         asMetadata: OAuthAuthorizationServerMetadata,
+        requestedScopes: Set<String>?,
         session: URLSession
     ) async throws {
         if let expiry = clientSecretExpiresAt, Date() >= expiry {
@@ -731,6 +736,7 @@ public final class OAuthAuthorizer: HTTPClientAuthorizer, @unchecked Sendable {
         if let (registration, updatedAuth) = try await clientRegistrar.register(
             configuration: configuration,
             asMetadata: asMetadata,
+            requestedScope: requestedScopes.flatMap(scopeSelector.serialize),
             session: session
         ) {
             configuration.authentication = updatedAuth

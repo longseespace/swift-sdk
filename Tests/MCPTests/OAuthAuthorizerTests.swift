@@ -144,6 +144,7 @@ final class MockClientRegistrar: OAuthClientRegistering, @unchecked Sendable {
     func register(
         configuration: OAuthConfiguration,
         asMetadata: OAuthAuthorizationServerMetadata,
+        requestedScope: String?,
         session: URLSession
     ) async throws -> (
         response: OAuthClientRegistrationResponse,

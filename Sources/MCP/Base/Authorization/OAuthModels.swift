@@ -74,6 +74,7 @@ struct OAuthAuthorizationServerMetadata: Decodable, Sendable, Equatable {
     let authorizationEndpoint: URL?
     let tokenEndpoint: URL?
     let registrationEndpoint: URL?
+    let grantTypesSupported: [String]?
     let codeChallengeMethodsSupported: [String]?
     let tokenEndpointAuthMethodsSupported: [String]?
     let clientIDMetadataDocumentSupported: Bool?
@@ -83,9 +84,30 @@ struct OAuthAuthorizationServerMetadata: Decodable, Sendable, Equatable {
         case authorizationEndpoint = "authorization_endpoint"
         case tokenEndpoint = "token_endpoint"
         case registrationEndpoint = "registration_endpoint"
+        case grantTypesSupported = "grant_types_supported"
         case codeChallengeMethodsSupported = "code_challenge_methods_supported"
         case tokenEndpointAuthMethodsSupported = "token_endpoint_auth_methods_supported"
         case clientIDMetadataDocumentSupported = "client_id_metadata_document_supported"
+    }
+
+    init(
+        issuer: URL?,
+        authorizationEndpoint: URL?,
+        tokenEndpoint: URL?,
+        registrationEndpoint: URL?,
+        grantTypesSupported: [String]? = nil,
+        codeChallengeMethodsSupported: [String]?,
+        tokenEndpointAuthMethodsSupported: [String]?,
+        clientIDMetadataDocumentSupported: Bool?
+    ) {
+        self.issuer = issuer
+        self.authorizationEndpoint = authorizationEndpoint
+        self.tokenEndpoint = tokenEndpoint
+        self.registrationEndpoint = registrationEndpoint
+        self.grantTypesSupported = grantTypesSupported
+        self.codeChallengeMethodsSupported = codeChallengeMethodsSupported
+        self.tokenEndpointAuthMethodsSupported = tokenEndpointAuthMethodsSupported
+        self.clientIDMetadataDocumentSupported = clientIDMetadataDocumentSupported
     }
 }
 

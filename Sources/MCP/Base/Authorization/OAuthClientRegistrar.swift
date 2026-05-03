@@ -9,6 +9,7 @@ protocol OAuthClientRegistering: Sendable {
     func register(
         configuration: OAuthConfiguration,
         asMetadata: OAuthAuthorizationServerMetadata,
+        requestedScope: String?,
         session: URLSession
     ) async throws -> (
         response: OAuthClientRegistrationResponse,
@@ -38,6 +39,7 @@ struct OAuthClientRegistrar: Sendable {
     func register(
         configuration: OAuthConfiguration,
         asMetadata: OAuthAuthorizationServerMetadata,
+        requestedScope: String?,
         session: URLSession
     ) async throws -> (
         response: OAuthClientRegistrationResponse,
@@ -79,7 +81,11 @@ struct OAuthClientRegistrar: Sendable {
         let responseTypes: [String]
         switch configuration.grantType {
         case .authorizationCode:
-            grantTypes = [OAuthGrantTypeValue.authorizationCode]
+            var supportedGrantTypes = [OAuthGrantTypeValue.authorizationCode]
+            if asMetadata.grantTypesSupported?.contains(OAuthGrantTypeValue.refreshToken) == true {
+                supportedGrantTypes.append(OAuthGrantTypeValue.refreshToken)
+            }
+            grantTypes = supportedGrantTypes
             responseTypes = [OAuthParameterName.code]
         case .clientCredentials:
             grantTypes = [OAuthGrantTypeValue.clientCredentials]
@@ -93,6 +99,9 @@ struct OAuthClientRegistrar: Sendable {
         ]
         if !responseTypes.isEmpty {
             registrationPayload["response_types"] = responseTypes
+        }
+        if let requestedScope, !requestedScope.isEmpty {
+            registrationPayload["scope"] = requestedScope
         }
         if configuration.grantType == .authorizationCode {
             registrationPayload["redirect_uris"] = [

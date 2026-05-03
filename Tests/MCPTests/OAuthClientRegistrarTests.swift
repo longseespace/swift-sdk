@@ -48,6 +48,7 @@ import Testing
             let result = try await registrar.register(
                 configuration: config,
                 asMetadata: makeASMetadata(),
+                requestedScope: nil,
                 session: session
             )
             #expect(result == nil)
@@ -60,6 +61,7 @@ import Testing
             let result = try await registrar.register(
                 configuration: config,
                 asMetadata: makeASMetadata(registrationEndpoint: nil),
+                requestedScope: nil,
                 session: session
             )
             #expect(result == nil)
@@ -82,6 +84,7 @@ import Testing
                 try await registrar.register(
                     configuration: config,
                     asMetadata: asMetadata,
+                    requestedScope: nil,
                     session: session
                 )
             }
@@ -107,6 +110,7 @@ import Testing
             let result = try await registrar.register(
                 configuration: config,
                 asMetadata: makeASMetadata(registrationEndpoint: registrationEndpoint),
+                requestedScope: nil,
                 session: session
             )
 
@@ -116,6 +120,77 @@ import Testing
                 clientSecret: "registered-secret"
             )
             #expect(resultValue.updatedAuthentication == expected)
+        }
+
+        @Test("Authorization code registration requests refresh_token when the server supports it")
+        func testAuthorizationCodeRegistrationRequestsRefreshGrantWhenSupported() async throws {
+            let body = try successRegistrationBody()
+            let (session, key) = makeIsolatedSession()
+            actor RequestCapture {
+                var value: URLRequest?
+                func set(_ request: URLRequest) { value = request }
+            }
+            let capture = RequestCapture()
+            await IsolatedMockURLProtocol.setHandler(key: key) { request in
+                await capture.set(request)
+                let response = HTTPURLResponse(
+                    url: self.registrationEndpoint,
+                    statusCode: 201,
+                    httpVersion: nil,
+                    headerFields: nil
+                )!
+                return (response, body)
+            }
+
+            let config = OAuthConfiguration(
+                grantType: .authorizationCode,
+                authentication: .none(clientID: ""),
+                authorizationRedirectURI: URL(string: "http://127.0.0.1:55842/callback")!
+            )
+            _ = try await registrar.register(
+                configuration: config,
+                asMetadata: OAuthAuthorizationServerMetadata(
+                    issuer: URL(string: "https://auth.example.com"),
+                    authorizationEndpoint: URL(string: "https://auth.example.com/authorize"),
+                    tokenEndpoint: URL(string: "https://auth.example.com/token"),
+                    registrationEndpoint: registrationEndpoint,
+                    grantTypesSupported: ["authorization_code", "refresh_token"],
+                    codeChallengeMethodsSupported: ["S256"],
+                    tokenEndpointAuthMethodsSupported: nil,
+                    clientIDMetadataDocumentSupported: nil
+                ),
+                requestedScope: "https://www.fastmail.com/dev/mcp offline_access",
+                session: session
+            )
+
+            let capturedRequest = try #require(await capture.value)
+            let capturedBody: Data = {
+                if let data = capturedRequest.httpBody {
+                    return data
+                }
+                guard let stream = capturedRequest.httpBodyStream else {
+                    return Data()
+                }
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+                defer { buffer.deallocate() }
+                while stream.hasBytesAvailable {
+                    let count = stream.read(buffer, maxLength: 4096)
+                    guard count > 0 else { break }
+                    data.append(buffer, count: count)
+                }
+                return data
+            }()
+            let payload = try #require(
+                JSONSerialization.jsonObject(with: capturedBody) as? [String: Any]
+            )
+            let grantTypes = try #require(payload["grant_types"] as? [String])
+            let scope = try #require(payload["scope"] as? String)
+
+            #expect(grantTypes == ["authorization_code", "refresh_token"])
+            #expect(scope == "https://www.fastmail.com/dev/mcp offline_access")
         }
 
         @Test("Throws on 4xx registration response")
@@ -135,6 +210,7 @@ import Testing
                 try await registrar.register(
                     configuration: config,
                     asMetadata: makeASMetadata(registrationEndpoint: registrationEndpoint),
+                    requestedScope: nil,
                     session: session
                 )
             }
@@ -155,6 +231,7 @@ import Testing
                 try await registrar.register(
                     configuration: config,
                     asMetadata: makeASMetadata(registrationEndpoint: registrationEndpoint),
+                    requestedScope: nil,
                     session: session
                 )
             }
